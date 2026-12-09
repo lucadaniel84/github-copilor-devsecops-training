@@ -1,53 +1,124 @@
 #!/usr/bin/env python3
-"""Print the system uptime in a human-readable format."""
+"""Print system uptime in a human-readable format."""
 
+import math
 import platform
 import re
 import subprocess
 import time
+from pathlib import Path
+
+
+class UptimeError(RuntimeError):
+    """Raised when system uptime cannot be retrieved or validated."""
+
+
+def _validate_seconds(value):
+    """Return a validated, non-negative uptime value as a float."""
+    try:
+        seconds = float(value)
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise UptimeError("Uptime value is not a valid number") from exc
+
+    if not math.isfinite(seconds) or seconds < 0:
+        raise UptimeError("Uptime value must be finite and non-negative")
+    return seconds
+
+
+def _linux_uptime():
+    """Read uptime from the kernel-provided procfs file."""
+    try:
+        fields = Path("/proc/uptime").read_text(encoding="ascii").split()
+        if not fields:
+            raise UptimeError("The uptime file is empty")
+        return _validate_seconds(fields[0])
+    except OSError as exc:
+        raise UptimeError("Could not read /proc/uptime") from exc
+
+
+def _windows_uptime():
+    """Get uptime from the Windows kernel API."""
+    try:
+        import ctypes
+
+        get_tick_count64 = ctypes.windll.kernel32.GetTickCount64
+        get_tick_count64.restype = ctypes.c_ulonglong
+        return _validate_seconds(get_tick_count64() / 1000)
+    except (AttributeError, OSError) as exc:
+        raise UptimeError("Could not retrieve uptime using the Windows API") from exc
+
+
+def _macos_uptime():
+    """Get boot time using the system sysctl utility with a timeout."""
+    try:
+        result = subprocess.run(
+            ["/usr/sbin/sysctl", "-n", "kern.boottime"],
+            capture_output=True,
+            text=True,
+            check=True,
+            timeout=5,
+            shell=False,
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise UptimeError("Could not retrieve boot time using sysctl") from exc
+
+    match = re.search(r"\bsec\s*=\s*(\d+)\b", result.stdout)
+    if match is None:
+        raise UptimeError("Could not parse the system boot time")
+
+    return _validate_seconds(time.time() - int(match.group(1)))
 
 
 def get_uptime_seconds():
-    system = platform.system()
+    """Return system uptime in seconds, or raise UptimeError on failure."""
+    try:
+        system = platform.system()
+    except Exception as exc:
+        raise UptimeError("Could not determine the operating system") from exc
 
-    if system == "Linux":
-        with open("/proc/uptime", encoding="ascii") as uptime_file:
-            return float(uptime_file.read().split()[0])
+    handlers = {
+        "Linux": _linux_uptime,
+        "Windows": _windows_uptime,
+        "Darwin": _macos_uptime,
+    }
+    handler = handlers.get(system)
+    if handler is None:
+        raise UptimeError(f"Uptime is not supported on {system!r}")
 
-    if system == "Windows":
-        import ctypes
-
-        return ctypes.windll.kernel32.GetTickCount64() / 1000
-
-    if system == "Darwin":
-        boot_time = subprocess.check_output(
-            ["sysctl", "-n", "kern.boottime"], text=True
-        )
-        match = re.search(r"sec = (\d+)", boot_time)
-        if match:
-            return time.time() - int(match.group(1))
-        raise RuntimeError("Could not determine the system boot time")
-
-    raise NotImplementedError(f"Uptime is not supported on {system}")
+    return _validate_seconds(handler())
 
 
 def format_uptime(seconds):
-    total_seconds = int(seconds)
+    """Format non-negative seconds as days, hours, minutes, and seconds."""
+    total_seconds = int(_validate_seconds(seconds))
     days, remainder = divmod(total_seconds, 24 * 60 * 60)
     hours, remainder = divmod(remainder, 60 * 60)
-    minutes, seconds = divmod(remainder, 60)
+    minutes, remaining_seconds = divmod(remainder, 60)
 
     parts = []
-    if days:
-        parts.append(f"{days} day{'s' if days != 1 else ''}")
-    if hours:
-        parts.append(f"{hours} hour{'s' if hours != 1 else ''}")
-    if minutes:
-        parts.append(f"{minutes} minute{'s' if minutes != 1 else ''}")
-    if not parts or seconds:
-        parts.append(f"{seconds} second{'s' if seconds != 1 else ''}")
+    for value, unit in (
+        (days, "day"),
+        (hours, "hour"),
+        (minutes, "minute"),
+        (remaining_seconds, "second"),
+    ):
+        if value or not parts:
+            parts.append(f"{value} {unit}{'' if value == 1 else 's'}")
     return ", ".join(parts)
 
 
+def main():
+    """Print uptime and return a process status code."""
+    try:
+        uptime = get_uptime_seconds()
+        print(f"System uptime: {format_uptime(uptime)}")
+        return 0
+    except UptimeError as exc:
+        print(f"Error: {exc}")
+        return 1
+    except (KeyboardInterrupt, BrokenPipeError):
+        return 1
+
+
 if __name__ == "__main__":
-    print(f"System uptime: {format_uptime(get_uptime_seconds())}")
+    raise SystemExit(main())
